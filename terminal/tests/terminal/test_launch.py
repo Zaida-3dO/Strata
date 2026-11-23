@@ -334,7 +334,7 @@ class RunConfig(unittest.TestCase):
         self.assertEqual(cfg["sampling"], {"temperature": 0.4})
         self.assertEqual(cfg["args"], [*self.BASE["args"], "--prompt-cache-spread"])  # #6469 spread enabled by default; no other args added
         plain = derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset())    # no earlier start: nothing to carry
-        self.assertNotIn("idle_unload_s", plain)
+        self.assertEqual(plain["idle_unload_s"], 900)                              # the default: unload after 15 idle minutes
         lazy = derive_config({**self.BASE, "vision": True}, S.LaunchSettings(), bool_flags=frozenset(),
                              prev={**self.BASE, "lazy_load": True})
         self.assertNotIn("lazy_load", lazy)                                       # lazy loading is text-only; the page itself refuses it for a picture model
