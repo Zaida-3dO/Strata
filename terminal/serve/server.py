@@ -106,6 +106,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     RATE_WINDOW_S,
     REASONING_CLOSE,
     REASONING_WRAP_UP,
+    REPEAT_CLOSE_KEEP,
     REPEAT_STOP_TOKENS,
     SESSION_WAIT_MAX_S,
     STALL_CPU_EPS_S,
@@ -5636,6 +5637,7 @@ class Service:
                 }
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
+        loop_closed, loop_wrap = False, False           # a run in the thinking was answered with the wrap-up (once); this pass ended on one
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
@@ -5837,6 +5839,7 @@ class Service:
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        loop_wrap = False
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
@@ -5875,6 +5878,13 @@ class Service:
                                 run_len = run_len + 1 if t == run_tok else 1
                                 run_tok = t
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                    if (thinking and not loop_closed and not cancel.is_set()
+                                            and parser.state == "reasoning" and parser.clean and not detok.pending()):
+                                        # a loop inside the thinking: close it like a budget that ran out and let the
+                                        # model answer, instead of ending the reply with no answer.  Once only: the
+                                        # next run (in the thinking again, or in the answer) ends the reply as before.
+                                        loop_closed = wrap = loop_wrap = True
+                                        break
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
                                 piece = detok.push(t)
@@ -6084,8 +6094,20 @@ class Service:
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
-                            break                       # no room left to answer: "length", as without a budget
-                        if wrap:
+                            repeated = loop_wrap        # no room left to answer: "length", as without a budget
+                            break
+                        if loop_wrap:
+                            # the run is not reasoning worth keeping: the model reads only a few copies of it
+                            same = 0
+                            while same < len(seg) and seg[-1 - same] == run_tok:
+                                same += 1
+                            if same > REPEAT_CLOSE_KEEP:
+                                del seg[len(seg) - same + REPEAT_CLOSE_KEEP:]
+                            print(f"[strata] the thinking repeated one token ({self.tok.decode([run_tok])!r}) {run_len} "
+                                  f"times in a row: wrapping up the thinking so the model answers (kept "
+                                  f"{min(same, REPEAT_CLOSE_KEEP)} of the {same} copies in its context)", flush=True)
+                            run_tok, run_len = None, 0  # the answer starts a new count
+                        elif wrap:
                             print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
                                   flush=True)
                         for t in extra:

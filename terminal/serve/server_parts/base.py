@@ -93,6 +93,10 @@ VISION_START = "<|vision_start|>"
 # broken state that answers one token forever (an issue saw 36,689 tokens of "!"). The config's "repeat_stop_tokens"
 # sets it; 0 turns it off.
 REPEAT_STOP_TOKENS = 256
+# A run of one token while the model is still THINKING is not the end of the request: the thinking is closed with the
+# budget's wrap-up (once per request) so the model answers from what it has.  Of the run, this many copies are kept in the
+# context the model reads again; the rest of the run is dropped from it (the client already has the text it streamed).
+REPEAT_CLOSE_KEEP = 8
 
 
 ANSWER_ROOM_MIN_CAP = 1024    # 0.1.45: from this max_tokens on, thinking without a budget is closed early enough to leave room to answer
