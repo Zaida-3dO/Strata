@@ -425,7 +425,9 @@ aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments
 (`"vram_segment_mib"`). `POST /v1/vram` with `{"reserve_mib": 8000}` shrinks it between requests until that much VRAM is free;
-`{"reserve_mib": null}` grows it back toward its full size, and `{"reserve_mib": 0}` takes all of it back. The experts of the
+`{"reserve_mib": null}` grows it back toward its full size, and `{"reserve_mib": 0}` takes all of it back. The resize
+waits its turn in the line: the request that is running and the requests already waiting finish first (it answers 409
+`model_busy` after 300 s). The experts of the
 segments given back are computed on the CPU, so answers keep coming, slower. Nothing resizes on its own. Not with a layer
 split, the helper caches, `--peer-device` or the resident low-RAM mode.
 
