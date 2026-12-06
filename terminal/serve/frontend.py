@@ -1038,14 +1038,16 @@ def _close_verdict(after: str, final: bool) -> str:
 
 
 def param_end(text: str, final: bool = False, name: str | None = None, hold: bool = True,
-              allow_reopen: bool = False, names=None, closer: str | None = None) -> int:
+              allow_reopen: bool = False, names=None, closer: str | None = None, used=None) -> int:
     """Where a parameter value in `text` ends: the first PARAM_END followed (after whitespace) by the next
     PARAM_START or FUNC_END, or by the wrapper's CALL_END when the call's `</function>` was left out (#4427) - the
     same text inside a value (a file that documents the call format, #210) is
     part of the value.  #4078: a close inside a call the value itself quotes (more _QUOTED_OPEN than FUNC_END before
     it), or one followed by the same string parameter `name` again, is part of the value too.  `text` starts at the value.
     #6032 R4: `closer` (`</NAME>` of a value opened as the element `<NAME>`) ends it too, under the same follower rule;
-    close_len() says which closer stands at the answer.
+    close_len() says which closer stands at the answer.  `used`: the parameters the call has already written; with
+    `allow_reopen`, a close followed by one of them is part of the value as well (a value that quotes the call format
+    repeats the call's own tags: the follower alone cannot tell the example from the next parameter).
     -1: none yet; -2: a candidate whose follower has not arrived (streaming; `final` accepts it)."""
     def nxt(start):
         a = text.find(PARAM_END, start)
@@ -1081,7 +1083,8 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
                 gt = after.find(">")
                 if gt < 0:
                     return at if final else -2
-                if not allow_reopen or name is None or after[len(PARAM_START):gt].strip() != name:
+                follower = after[len(PARAM_START):gt].strip()
+                if not allow_reopen or name is None or (follower != name and follower not in (used or ())):
                     return at
             elif after.startswith((FUNC_END, CALL_END)):          # #4427: the model left out its `</function>`
                 verdict = _close_verdict(after, final) if hold else "end"      # hold=False: a call inside the reasoning keeps its old rule
@@ -1298,7 +1301,7 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
                 return -1
             pname = param_name(text[pos:gt].split("=", 1)[1], names)
             end = param_end(text[gt + 1:], final, pname, hold, allow_reopen=True,
-                            names=(set(names) - seen - {pname}) if names else None)
+                            names=(set(names) - seen - {pname}) if names else None, used=seen)
             if end < 0:
                 return -1
             seen.add(pname)
@@ -1307,7 +1310,7 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
             pname, length, _ = got
             closer = "</%s>" % pname if pname and s.startswith("<%s>" % pname) else None
             end = param_end(text[pos + length:], final, pname, hold, allow_reopen=True,
-                            names=set(names) - seen - {pname}, closer=closer)
+                            names=set(names) - seen - {pname}, closer=closer, used=seen)
             if end < 0:
                 return -1
             seen.add(pname)
@@ -1387,6 +1390,7 @@ def function_end(text: str) -> int:
     if gt < 0:
         return -1
     pos = gt + 1
+    used = set()
     while True:
         rest = text[pos:]
         s = rest.lstrip()
@@ -1395,9 +1399,11 @@ def function_end(text: str) -> int:
             gt = text.find(">", pos)
             if gt < 0:
                 return -1
-            end = param_end(text[gt + 1:], name=param_name(text[pos:gt].split("=", 1)[1]), hold=False, allow_reopen=True)   # a bare or unwrapped call: the old rule
+            pname = param_name(text[pos:gt].split("=", 1)[1])
+            end = param_end(text[gt + 1:], name=pname, hold=False, allow_reopen=True, used=used)   # a bare or unwrapped call: the old rule
             if end < 0:
                 return -1
+            used.add(pname)
             pos = gt + 1 + end + len(PARAM_END)
         elif s.startswith(FUNC_END):
             return pos + len(FUNC_END)
@@ -1735,6 +1741,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
             args.update(got[0])
             rest = ""
     openers = dropped = 0
+    written = set()                                          # the parameters read so far (param_end's `used`)
     while True:
         # #6032 R2 (recover): where a parameter may begin, a damaged opener of a declared parameter not set yet
         # counts (opener_at); anything else is skipped to the next `<parameter=`, as before
@@ -1762,7 +1769,8 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
             # #5493: a close followed by the same name again is part of a STRING value (#4078); a non-string parameter
             # written twice is two writes of it, and the later one counts
             end = param_end(rest, final=True, name=pname, allow_reopen=(declared is None or _declares(declared, "string")),
-                            names={n for n in props if n not in args and n != pname} if recover else None, closer=closer)
+                            names={n for n in props if n not in args and n != pname} if recover else None, closer=closer,
+                            used=written)
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + close_len(rest, end, closer):] if end >= 0 else ""
             if value.startswith("\n"):
@@ -1770,6 +1778,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
             if value.endswith("\n"):
                 value = value[:-1]
         v = coerce_value(value, declared, notes) if pname else _SKIP
+        written.add(pname)
         if v is not _SKIP:
             args[pname] = v
     if recover and openers and dropped == openers and not args:
@@ -2203,6 +2212,7 @@ class OutputParser:
         self.snames = None           # ... the declared ones not set yet, for the current value's end (recover only)
         self.scloser = None          # #6032 R4: `</NAME>` when the current value was opened as the element `<NAME>`
         self.spname = None
+        self.sused: set = set()      # the parameters the call has written so far, read or not (param_end's `used`)
         self.sraw_pname = ""
         self.svstart = 0
 
@@ -2361,6 +2371,7 @@ class OutputParser:
                         got = (param_name(stripped[11:b], self.sdeclared), b + 1, None)  # #6032 R1: as parse_tool_call names it
                     pname, length, inline = got
                     self.sp += length
+                    self.sused.add(pname)
                     self.sraw_pname = pname
                     self.spname = pname
                     self.snames = (set(self.sdeclared) - self.sset - {pname}) if self.recover else None
@@ -2403,7 +2414,7 @@ class OutputParser:
                 # the walk starts at the value (a quoted call's opener counts); only a close in the new text can end it
                 closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
                 end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
-                                names=self.snames, closer=self.scloser) if any(c in rest for c in closers) else -1
+                                names=self.snames, closer=self.scloser, used=self.sused) if any(c in rest for c in closers) else -1
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
                     value = rest[:end]
@@ -2426,7 +2437,7 @@ class OutputParser:
                 declared = self.sdeclared.get(self.sraw_pname)
                 end = param_end(rest, self._final, name=self.spname,         # the rule of parse_tool_call (#5493)
                                 allow_reopen=(declared is None or _declares(declared, "string")), names=self.snames,
-                                closer=self.scloser)
+                                closer=self.scloser, used=self.sused)
                 if end < 0:
                     return out
                 value = rest[:end]
