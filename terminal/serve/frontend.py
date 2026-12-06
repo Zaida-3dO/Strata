@@ -1813,7 +1813,7 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, salvage: bool = False):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -1821,6 +1821,11 @@ class OutputParser:
         # #4663: the request defers tools (Anthropic's tool search, see anthropic_tools): the client holds back more tools
         # than it declares, so a call for an undeclared name is a call too - Claude Code runs it, where text ended the turn.
         self.deferred = deferred
+        # salvage (#4622's "call" mode): a call in the answer that the end of the output cut before it was announced (max
+        # tokens, a cancel, a disconnect) becomes a call of the parameters that closed whole (_salvage), not the raw format
+        # as text: the client answers a schema error or a missing tool, where text was taken for an answer.  A call cut
+        # inside the reasoning stays reasoning (#1058), one already streamed stays unfinished (#211).
+        self.salvage = salvage
         # #804/#3075: in the answer too, a call counts only for a tool the request declared.  With tools declared a
         # call for another name stays text (the Responses spelling `namespace__tool` of a `namespace.tool` counts as
         # that tool); `declared_only` extends the rule to a request that declared none (Chat Completions, Anthropic:
@@ -3098,6 +3103,13 @@ class OutputParser:
             return out
         if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
+        if self.salvage and self.buf and reason not in (None, "stop") and self.state in ("call", "json", "invoke") \
+                and not self.bare:
+            call = self._salvage()
+            if call is not None:
+                out.append(Event("tool_call", call=call))
+                self.buf = ""
+                return out
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
@@ -3105,6 +3117,49 @@ class OutputParser:
             out.append(Event(kind, text))
             self.buf = ""
         return out
+
+    def _salvage(self) -> ToolCall | None:
+        """The call the end of the output cut inside (self.buf, in the "call", "json" or "invoke" state) -> a call of its
+        name and the parameters that closed whole; the value the cut came inside is left out.  None while not even its
+        name was whole."""
+        if self.state == "json":
+            m = re.search(r'"name"\s*:\s*"([^"\\\n]+)"', self.buf)
+            return ToolCall(name=m.group(1).strip(), arguments={}) if m and m.group(1).strip() else None
+        body, invoke = self.buf, self.state == "invoke"
+        if invoke:
+            if not _INVOKE_OPEN.match(body.lstrip()):
+                return None
+            body = invoke_to_template(body)
+        m = re.match(r"\s*<function=([^<>\n]*)>", body)
+        name = self.aliases.get(m.group(1).strip(), m.group(1).strip()) if m else ""
+        if not name:
+            return None
+        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+        args, written, rest = {}, set(), body[m.end():]
+        while True:
+            s = rest.lstrip()
+            gt = s.find(">")
+            if not s.startswith(PARAM_START) or gt < 0:
+                break
+            pname = param_name(s[len(PARAM_START):gt], props)
+            value = s[gt + 1:]
+            declared = declared_type(props.get(pname)) if pname else None
+            kw = dict(name=pname, allow_reopen=(declared is None or _declares(declared, "string")), used=written,
+                      followers=not invoke)
+            end = param_end(value, **kw)
+            if end == -2:                       # a closer with nothing after it: the value did close
+                end = param_end(value, final=True, **kw)
+            if end < 0:
+                break                           # the cut came inside this value: it is not part of the call
+            rest = value[end + close_len(value, end):]
+            value = value[:end]
+            value = value[1:] if value.startswith("\n") else value
+            value = value[:-1] if value.endswith("\n") else value
+            v = coerce_value(value, declared, self.notes) if pname else _SKIP
+            written.add(pname)
+            if v is not _SKIP:
+                args[pname] = v
+        return ToolCall(name=name, arguments=args)
 
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
@@ -3138,9 +3193,9 @@ class JsonOutputParser(OutputParser):
     not the server's tool_call_recovery is on.  Everything else (reasoning, code fences, declared-tool rules) is OutputParser's."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, salvage: bool = False):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, salvage=salvage)
 
 
 class Hy4OutputParser(OutputParser):
@@ -3149,9 +3204,9 @@ class Hy4OutputParser(OutputParser):
     OutputParser's.  A call is in the declared-tool form once translated, so the recovery that reads a drifted opener is on, as for the JSON form."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, salvage: bool = False):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, salvage=salvage)
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
 
@@ -3171,9 +3226,9 @@ class InklingOutputParser(JsonOutputParser):
     so `reasoning_effort=none`, interleaved thinking, and direct tool calls all parse cleanly."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False, salvage: bool = False):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, salvage=salvage)
         from serve import inkling_dialect
         self._dialect = inkling_dialect.InklingDialect()
 

@@ -5844,7 +5844,8 @@ class Service:
         parse_tools = with_history_tools(with_parse_only(tools, sampling), sampling)
         parser = self.parser_cls(thinking=thinking, tools=parse_tools, stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
-                                 deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+                                 deferred=deferred or self.undeclared_tool_calls == "call",   # #4622: opt-in, as for a deferred tool
+                                 salvage=self.undeclared_tool_calls == "call")   # ... and a cut call is a call too
         inkling_special_ids = None
         if self.inkling and hasattr(parser, "feed_token"):
             types = getattr(self.tok, "token_types", None)
@@ -6296,7 +6297,8 @@ class Service:
                                     parser = self.parser_cls(thinking=False, tools=parse_tools,
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
-                                                             deferred=deferred or self.undeclared_tool_calls == "call")
+                                                             deferred=deferred or self.undeclared_tool_calls == "call",
+                                                             salvage=self.undeclared_tool_calls == "call")
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it

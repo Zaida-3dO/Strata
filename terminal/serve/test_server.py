@@ -5185,6 +5185,31 @@ class ForcedToolChoice(unittest.TestCase):
         finally:
             self.svc.undeclared_tool_calls = "text"
 
+    def test_undeclared_tool_calls_call_salvages_a_cut_call(self):
+        """#4622's "call" mode: a call max_tokens cut before it was announced (Claude's dialect is read whole, never
+        streamed) comes back as a call of the parameters that closed whole (the client answers it), not as its text; the
+        default ("text") keeps the text, as before.  A call in the template's form is streamed as it arrives and a cut one
+        stays unfinished (#211), in both modes."""
+        answer = ('<function_calls>\n<invoke name="search">\n<parameter name="q">2+2</parameter>\n'
+                  '<parameter name="note">a long note that the limit cuts')
+        def generate(ids, max_new, sampling, cancel, embeddings=None):     # the engine stops at the limit, as a real one
+            self.engine.prompts.append(list(ids))
+            yield from self.tok.encode("</think>\n\n" + answer)[:max_new]
+        self.engine.generate = generate
+        budget = {"max_tokens": len("</think>\n\n" + answer) - 10}
+        self.svc.undeclared_tool_calls = "call"
+        try:
+            for stream in (False, True):
+                with self.subTest(mode="call", stream=stream):
+                    code, b = self.openai(stream=stream, **budget)
+                    finish, calls, _ = self.call_of(code, b, stream)
+                    self.assertEqual((finish, calls), ("length", [("search", {"q": "2+2"})]), b)
+        finally:
+            self.svc.undeclared_tool_calls = "text"
+        code, b = self.openai(stream=False, **budget)
+        self.assertEqual(self.call_of(code, b, False)[:2], ("length", []), b)
+        self.assertIn('<invoke name="search">', b["choices"][0]["message"]["content"])
+
     def test_parse_only_tool_names_on_both_routes(self):
         """parse_only_tool_names: a call of a tool the request lists there is a tool call on Chat Completions and on
         Anthropic, in the default "text" mode, while the prompt the model saw does not name the tool."""
