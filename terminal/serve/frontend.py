@@ -1408,9 +1408,10 @@ def function_end(text: str) -> int:
 _JSON_FENCE = re.compile(r"```[ \t]*(?:json)?[ \t]*\r?\n\s*", re.I)
 
 
-def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
+def json_tool_call(body: str, schemas: dict, any_name: bool = False) -> ToolCall | None:
     """`{"name": N, "arguments": {...}}` (or "parameters", or the arguments as a JSON string) of a declared tool -> its
-    call; anything else -> None.  #2037: the object may sit in a Markdown fence (```json ... ```)."""
+    call; anything else -> None.  #2037: the object may sit in a Markdown fence (```json ... ```).  `any_name` (the
+    parser's `deferred`, #4622's "call" mode): a name the request did not declare is a call too, as in the template form."""
     body = body.strip()
     m = _JSON_FENCE.match(body)
     if m:
@@ -1420,7 +1421,9 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
         obj = json.loads(body)
     except ValueError:
         return None
-    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or obj["name"] not in schemas:
+    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not obj["name"].strip():
+        return None
+    if obj["name"] not in schemas and not any_name:
         return None
     args = obj.get("arguments", obj.get("parameters", {}))
     if isinstance(args, str):
@@ -1877,9 +1880,10 @@ class OutputParser:
 
     def _callable(self, name: str) -> bool:
         """#3075: may a call for `name` be a call?  A tool the request declared (or its Responses spelling); with
-        none declared, only where `declared_only` is off."""
+        none declared, only where `declared_only` is off, or where `deferred` makes every name a call (#4622's "call" mode:
+        the client answers a name it does not have, which a request with no tools at all needs as much as one with some)."""
         if not self.schemas:
-            return not self.declared_only
+            return self.deferred or not self.declared_only
         return name in self.schemas or name in self.aliases or self.deferred
 
     def _loose_open(self, after: str):
@@ -1920,14 +1924,14 @@ class OutputParser:
                 return "wait" if "\n" not in after else "text"
             return "param" if after[len(PARAM_START):gt] in self.schemas else "text"
         if after.startswith("{"):
-            return "json" if self.schemas else "text"
+            return "json" if self.schemas or self.deferred else "text"
         if after.startswith("```") or (after and "```".startswith(after)):
             # #2037: the JSON call inside a Markdown fence (```json ... ```) in the explicit wrapper
             m = _JSON_FENCE.match(after)
             if m:
                 rest = after[m.end():]
                 if rest.startswith("{"):
-                    return "json" if self.schemas else "text"
+                    return "json" if self.schemas or self.deferred else "text"
                 return "wait" if not rest else "text"
             return "wait" if "\n" not in after else "text"
         if not after or FUNC_START.startswith(after) or PARAM_START.startswith(after):
@@ -2602,7 +2606,8 @@ class OutputParser:
                         out += self._release(False)
                     continue
                 i = self.buf.find(THINK_END)
-                tool = self.buf.find(CALL_START) if self.schemas else -1
+                # (`deferred`: a request with no tools still has its calls read, see _callable)
+                tool = self.buf.find(CALL_START) if self.schemas or self.deferred else -1
                 bare = self._bare_in_reasoning() if self.recover and self.schemas else None
                 if bare is not None and (i < 0 or bare[0] < i) and (tool < 0 or bare[0] < tool):
                     # #5804 (recover): a declared tool's `<function=NAME>` at the start of a line, outside code, is a call in the reasoning too
@@ -2625,7 +2630,7 @@ class OutputParser:
                     continue
                 if i < 0:
                     keep = self._hold(self.buf, ((THINK_END, CALL_START, FUNC_START) if self.recover else (THINK_END, CALL_START))
-                                      if self.schemas else (THINK_END,))
+                                      if self.schemas or self.deferred else (THINK_END,))
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -2846,7 +2851,7 @@ class OutputParser:
                 i = self.buf.find(CALL_END)
                 if i < 0:
                     return out
-                call = json_tool_call(self.buf[:i].strip(), self.schemas)
+                call = json_tool_call(self.buf[:i].strip(), self.schemas, any_name=self.deferred)
                 if call is None:
                     out.append(Event("content", self._track(CALL_START + self.buf[:i + len(CALL_END)])))
                 else:
