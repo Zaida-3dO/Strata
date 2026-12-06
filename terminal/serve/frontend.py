@@ -1050,8 +1050,9 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
     part of the value.  #4078: a close inside a call the value itself quotes (more _QUOTED_OPEN than FUNC_END before
     it), or one followed by the same string parameter `name` again, is part of the value too.  `text` starts at the value.
     #6032 R4: `closer` (`</NAME>` of a value opened as the element `<NAME>`) ends it too, under the same follower rule;
-    close_len() says which closer stands at the answer.  `used`: the parameters the call has already written; with
-    `allow_reopen`, a close followed by one of them is part of the value as well (a value that quotes the call format
+    close_len() says which closer stands at the answer.  `used`: the parameters the call has already written that may
+    not be written again (a declared non-string one may: #5493's rewrite); with `allow_reopen`, a close followed by one
+    of them is part of the value as well (a value that quotes the call format
     repeats the call's own tags: the follower alone cannot tell the example from the next parameter).  `followers`
     False: only the call format's own tags follow a value (#6032's damaged followers and stubs do not; a call read from
     Claude's dialect, whose own tags were already rewritten, so its `</invoke>` left in a value is value text).
@@ -1276,11 +1277,12 @@ def opener_at(s: str, names=None, final: bool = False):
     return None
 
 
-def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> int:
+def call_end(text: str, final: bool = False, hold: bool = True, names=None, rewrite=frozenset()) -> int:
     """Where a tool call's body ends (#210): the `</tool_call>` after the call's own `</function>`, found by walking
     its parameters with param_end, so a value may contain either tag.  -1: not complete yet.  A body that is not in
     the call format ends at the first `</tool_call>`, as before.  #6032 R4 (recover): `names` - the declared
-    parameters of the call's tool - lets the walk step over damaged openers and elements as parse_tool_call reads them."""
+    parameters of the call's tool - lets the walk step over damaged openers and elements as parse_tool_call reads them.
+    `rewrite`: the tool's declared non-string parameters, which #5493 lets the call write again (param_end's `used`)."""
     seen = set()
     s = text.lstrip()
     pos = len(text) - len(s)
@@ -1308,7 +1310,7 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
                 return -1
             pname = param_name(text[pos:gt].split("=", 1)[1], names)
             end = param_end(text[gt + 1:], final, pname, hold, allow_reopen=True,
-                            names=(set(names) - seen - {pname}) if names else None, used=seen)
+                            names=(set(names) - seen - {pname}) if names else None, used=seen - rewrite)
             if end < 0:
                 return -1
             seen.add(pname)
@@ -1317,7 +1319,7 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
             pname, length, _ = got
             closer = "</%s>" % pname if pname and s.startswith("<%s>" % pname) else None
             end = param_end(text[pos + length:], final, pname, hold, allow_reopen=True,
-                            names=set(names) - seen - {pname}, closer=closer, used=seen)
+                            names=set(names) - seen - {pname}, closer=closer, used=seen - rewrite)
             if end < 0:
                 return -1
             seen.add(pname)
@@ -1787,7 +1789,8 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
             if value.endswith("\n"):
                 value = value[:-1]
         v = coerce_value(value, declared, notes) if pname else _SKIP
-        written.add(pname)
+        if declared is None or _declares(declared, "string"):
+            written.add(pname)                               # (a non-string one may be written again, #5493)
         if v is not _SKIP:
             args[pname] = v
     if recover and openers and dropped == openers and not args:
@@ -2257,7 +2260,7 @@ class OutputParser:
         self.snames = None           # ... the declared ones not set yet, for the current value's end (recover only)
         self.scloser = None          # #6032 R4: `</NAME>` when the current value was opened as the element `<NAME>`
         self.spname = None
-        self.sused: set = set()      # the parameters the call has written so far, read or not (param_end's `used`)
+        self.sused: set = set()      # the string parameters the call has written so far (param_end's `used`)
         self.sraw_pname = ""
         self.svstart = 0
 
@@ -2320,6 +2323,16 @@ class OutputParser:
         props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
         return set(props) or None
 
+    def _call_rewrite(self) -> frozenset:
+        """The declared non-string parameters of the tool the call in self.buf names (call_end's `rewrite`)."""
+        m = re.match(r"\s*<function=([^<>\n]*)>", self.buf)
+        if not m:
+            return frozenset()
+        name = self.aliases.get(m.group(1).strip(), m.group(1).strip())
+        props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
+        return frozenset(k for k, v in props.items()
+                         if declared_type(v) is not None and not _declares(declared_type(v), "string"))
+
     def _wrapped_call_end(self) -> int:
         # Without a closing tag the structural walk cannot finish. Search only
         # newly appended text plus enough overlap for a tag split across feeds.
@@ -2332,10 +2345,10 @@ class OutputParser:
                 self._call_end_checked = len(self.buf)
                 return -1
         self._restore_scan_body()
-        names = self._call_names()
-        end = call_end(self.buf, self._final, names=names)
+        names, rewrite = self._call_names(), self._call_rewrite()
+        end = call_end(self.buf, self._final, names=names, rewrite=rewrite)
         # #4701: a complete closing sequence may be waiting for lookahead or finish(), not another closing tag.
-        pending = end < 0 and not self._final and call_end(self.buf, final=True, names=names) >= 0
+        pending = end < 0 and not self._final and call_end(self.buf, final=True, names=names, rewrite=rewrite) >= 0
         self._call_end_checked = -1 if end >= 0 or pending else len(self.buf)
         return end
 
@@ -2416,7 +2429,8 @@ class OutputParser:
                         got = (param_name(stripped[11:b], self.sdeclared), b + 1, None)  # #6032 R1: as parse_tool_call names it
                     pname, length, inline = got
                     self.sp += length
-                    self.sused.add(pname)
+                    if self.sdeclared.get(pname) is None or _declares(self.sdeclared.get(pname), "string"):
+                        self.sused.add(pname)   # (a non-string one may be written again, #5493)
                     self.sraw_pname = pname
                     self.spname = pname
                     self.snames = (set(self.sdeclared) - self.sset - {pname}) if self.recover else None
@@ -3156,7 +3170,8 @@ class OutputParser:
             value = value[1:] if value.startswith("\n") else value
             value = value[:-1] if value.endswith("\n") else value
             v = coerce_value(value, declared, self.notes) if pname else _SKIP
-            written.add(pname)
+            if declared is None or _declares(declared, "string"):
+                written.add(pname)
             if v is not _SKIP:
                 args[pname] = v
         return ToolCall(name=name, arguments=args)

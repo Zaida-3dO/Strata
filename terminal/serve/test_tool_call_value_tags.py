@@ -53,6 +53,18 @@ class ValueTags(unittest.TestCase):
                 '</parameter>\n</function>\n</tool_call>')
         each_way(self, text, {"content": "abc", "path": "b.py"})
 
+    def test_a_declared_non_string_parameter_may_still_be_written_again(self):
+        # #5493: the model rewrites an array parameter after another one; the later write counts, the string ends
+        tools = [{"name": "fit", "parameters": {"properties": {"path": {"type": "string"},
+                                                               "bounds": {"type": "array"}}}}]
+        text = ('<tool_call>\n<function=fit>\n<parameter=bounds>\n[1, 2]\n</parameter>\n<parameter=path>\ncurve.dat\n'
+                '</parameter>\n<parameter=bounds>\n[10, 20]\n</parameter>\n</function>\n</tool_call>')
+        for stream_tools in (False, True):
+            for step in (1, 7, 4096):
+                with self.subTest(stream_tools=stream_tools, step=step):
+                    self.assertEqual(run(text, step, stream_tools, tools=tools),
+                                     ([("fit", {"path": "curve.dat", "bounds": [10, 20]})], ""))
+
     def test_undeclared_tool_in_call_mode(self):
         text = '<tool_call>\n<function=mystery>\n<parameter=x>\nplain text\n</parameter>\n</function>\n</tool_call>'
         for step in (1, 7, 4096):
