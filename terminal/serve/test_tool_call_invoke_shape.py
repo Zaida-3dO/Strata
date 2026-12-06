@@ -3,18 +3,20 @@ the one-line block, a value that quotes the dialect, two blocks in one answer, a
 name, a request with no tools).
 
 Seen in a live incident: a local model imitating Claude wrote its whole call in Claude's markup and it landed in the
-transcript as text.  Like the rest of the dialect this is read with tool_call_recovery on (the server's default); a
+transcript as text; it often carries the namespace prefix of Claude's own markup on the tags, which reads as the plain
+spelling.  Like the rest of the dialect this is read with tool_call_recovery on (the server's default); a
 quoted example in a code fence stays text.
 
     python -m pytest serve/test_tool_call_invoke_shape.py -q
 """
+import re
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve.frontend import OutputParser  # noqa: E402
+from serve.frontend import _NS, OutputParser  # noqa: E402
 
 PLAIN = ('<function_calls><invoke name="search"><parameter name="query">\nsolar flux\n</parameter>'
          '</invoke></function_calls>')
@@ -93,6 +95,44 @@ class InvokeShape(unittest.TestCase):
 
     def test_off_without_recovery_as_before(self):
         self.assertEqual(run(PLAIN, SEARCH, 7, recover=False), ([], PLAIN))
+
+
+def spaced(text):
+    """`text` with the namespace prefix Claude's own markup has on the dialect's tags."""
+    return re.sub(r"<(/?)(function_calls|invoke|parameter)\b", lambda m: "<" + m.group(1) + _NS + m.group(2), text)
+
+
+class Namespaced(unittest.TestCase):
+    def test_namespaced_tags_are_the_dialect(self):
+        for text, want in ((spaced(PLAIN), ("search", {"query": "solar flux"})),
+                           (spaced(LINES), ("get_weather", {"city": "Oslo"}))):
+            self.assertIn(_NS, text)
+            for tools, deferred in ((SEARCH, False), (None, True)):
+                for stream_tools in (False, True):
+                    for step in (1, 2, 3, 7, 4096):
+                        with self.subTest(text=text[:30], tools=bool(tools), stream_tools=stream_tools, step=step):
+                            self.assertEqual(run(text, tools, step, deferred, stream_tools), ([want], ""))
+
+    def test_prose_around_and_two_blocks(self):
+        text = "Sending it now.\n" + spaced(PLAIN) + "\n" + spaced(LINES) + "\nWatch this space."
+        for step in (1, 5, 4096):
+            with self.subTest(step=step):
+                self.assertEqual(run(text, None, step), ([("search", {"query": "solar flux"}),
+                                                         ("get_weather", {"city": "Oslo"})],
+                                                        "Sending it now.Watch this space."))
+
+    def test_quoted_in_code_or_without_recovery_stays_as_written(self):
+        quoted = "The format:\n```\n" + spaced(LINES) + "\n```\ndone, and `" + spaced(PLAIN) + "` inline."
+        for step in (1, 3, 4096):
+            with self.subTest(step=step):
+                self.assertEqual(run(quoted, None, step), ([], quoted))
+                self.assertEqual(run(spaced(PLAIN), SEARCH, step, recover=False), ([], spaced(PLAIN)))
+
+    def test_a_namespaced_word_that_is_no_tag_is_untouched(self):
+        for text in ("a <" + _NS + "parameterless> b", "x <" + _NS + "inv", "<a href='x'>link</a>", "ends with <a"):
+            for step in (1, 2, 4096):
+                with self.subTest(text=text, step=step):
+                    self.assertEqual(run(text, None, step), ([], text))
 
 
 if __name__ == "__main__":
