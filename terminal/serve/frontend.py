@@ -974,6 +974,10 @@ _INVOKE_PART = re.compile(r'<(?:i(?:n(?:v(?:o(?:k(?:e(?:\s+(?:n(?:a(?:m(?:e(?:=(
 _INVOKE_PARAM = re.compile(r'((?:<invoke\s+name="[^"<>\n]+"\s*>|</parameter>)\s*)<parameter\s+name="([^"<>\n]+)"\s*>')
 # the call's end: `</invoke>` right after a value's `</parameter>` or the opener (a value may hold the words)
 _INVOKE_END = re.compile(r'(?:</parameter>|<invoke\s+name="[^"<>\n]+"\s*>)\s*</invoke>')
+# Claude's dialect with its namespace prefix on the tags (a model imitating Claude's own markup); read as the plain spelling
+_NS = "antml:"
+_NS_TAG = re.compile(r"<(/?)" + _NS + r"(function_calls|invoke|parameter)(?=[\s>])")
+_NS_TAGS = tuple(f"<{c}{_NS}{t}" for c in ("", "/") for t in ("function_calls", "invoke", "parameter"))
 
 
 def invoke_to_template(raw: str) -> str:
@@ -2612,7 +2616,32 @@ class OutputParser:
         self.buf += delta
         if self.schemas and delta:
             self._held = self._prefixed(len(delta))
+        if self.recover and delta and not self._held and self.state in ("content", "invoke"):
+            self._held = self._unspaced(len(delta))
         return self._feed()
+
+    def _unspaced(self, fresh: int) -> str:
+        """Claude's dialect written with its namespace prefix on the tags is the plain dialect (#5969 / #6022 read it): in the
+        answer such a tag is rewritten where a call could open (outside code), and inside a dialect call ("invoke") each one.
+        Returns a tag still arriving at the end of the buffer, which feed() holds back until the next delta.  `fresh`: the
+        length of the text just added (see _prefixed)."""
+        start = max(0, len(self.buf) - fresh - _PREFIX_LOOKBACK)
+        k = self.buf.find("<", start)
+        if k < 0:
+            return ""
+        out, pos = [], k
+        for m in _NS_TAG.finditer(self.buf, k):
+            if self.state == "invoke" or self._opens_at(m.start()):
+                out.append(self.buf[pos:m.start()] + "<" + m.group(1) + m.group(2))
+                pos = m.end()
+        if out:
+            self.buf = self.buf[:k] + "".join(out) + self.buf[pos:]
+        k = self.buf.rfind("<", max(0, len(self.buf) - max(map(len, _NS_TAGS))))
+        tail = self.buf[k:] if k >= 0 else ""
+        if tail.startswith(("<a", "</a")) and any(t.startswith(tail) for t in _NS_TAGS):
+            self.buf = self.buf[:k]
+            return tail
+        return ""
 
     def _feed(self) -> list[Event]:
         out: list[Event] = []
