@@ -1038,7 +1038,8 @@ def _close_verdict(after: str, final: bool) -> str:
 
 
 def param_end(text: str, final: bool = False, name: str | None = None, hold: bool = True,
-              allow_reopen: bool = False, names=None, closer: str | None = None, used=None) -> int:
+              allow_reopen: bool = False, names=None, closer: str | None = None, used=None,
+              followers: bool = True) -> int:
     """Where a parameter value in `text` ends: the first PARAM_END followed (after whitespace) by the next
     PARAM_START or FUNC_END, or by the wrapper's CALL_END when the call's `</function>` was left out (#4427) - the
     same text inside a value (a file that documents the call format, #210) is
@@ -1047,7 +1048,9 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
     #6032 R4: `closer` (`</NAME>` of a value opened as the element `<NAME>`) ends it too, under the same follower rule;
     close_len() says which closer stands at the answer.  `used`: the parameters the call has already written; with
     `allow_reopen`, a close followed by one of them is part of the value as well (a value that quotes the call format
-    repeats the call's own tags: the follower alone cannot tell the example from the next parameter).
+    repeats the call's own tags: the follower alone cannot tell the example from the next parameter).  `followers`
+    False: only the call format's own tags follow a value (#6032's damaged followers and stubs do not; a call read from
+    Claude's dialect, whose own tags were already rewritten, so its `</invoke>` left in a value is value text).
     -1: none yet; -2: a candidate whose follower has not arrived (streaming; `final` accepts it)."""
     def nxt(start):
         a = text.find(PARAM_END, start)
@@ -1092,16 +1095,16 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
                     return at
                 if verdict == "hold":
                     return -2
-            elif after.startswith(FOLLOWERS) or _follower_form(after):    # #6032 R1: the damaged followers
+            elif followers and (after.startswith(FOLLOWERS) or _follower_form(after)):    # #6032 R1: the damaged followers
                 return at
             elif names and opener_at(after, names, final) not in (None, "pending"):
                 return at                       # #6032 R2: `<NAME>` / `</NAME>` of a declared parameter not set yet
-            elif names is not None and _stub_follows(after):
+            elif followers and names is not None and _stub_follows(after):
                 return at                       # #6032 R5 (recover): the model's empty stub, or a repeated closer
             elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after) or CALL_END.startswith(after) \
-                    or any(t.startswith(after) for t in FOLLOWERS) or _follower_form(after) is None \
+                    or (followers and (any(t.startswith(after) for t in FOLLOWERS) or _follower_form(after) is None)) \
                     or (names and opener_at(after, names, final) == "pending") \
-                    or (names is not None and _stub_follows(after) is None):
+                    or (followers and names is not None and _stub_follows(after) is None):
                 return at if final else -2
         at = nxt(at + 1)
     return -1
@@ -1717,10 +1720,12 @@ def coerce_value(value: str, declared, notes: list | None = None):
     return v
 
 
-def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = None, recover: bool = False) -> ToolCall:
+def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = None, recover: bool = False,
+                    invoke: bool = False) -> ToolCall:
     """`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>` -> ToolCall. Values are JSON-decoded
     when the tool's schema says the parameter is not a string (or, without a schema, when they parse as JSON
-    objects/arrays/numbers/booleans)."""
+    objects/arrays/numbers/booleans).  `invoke`: the body is a call of Claude's dialect in the template's form
+    (invoke_to_template), whose values end only at the template's own tags (param_end's `followers`)."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
@@ -1770,7 +1775,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
             # written twice is two writes of it, and the later one counts
             end = param_end(rest, final=True, name=pname, allow_reopen=(declared is None or _declares(declared, "string")),
                             names={n for n in props if n not in args and n != pname} if recover else None, closer=closer,
-                            used=written)
+                            used=written, followers=not invoke)
             value = rest[:end] if end >= 0 else rest
             rest = rest[end + close_len(rest, end, closer):] if end >= 0 else ""
             if value.startswith("\n"):
@@ -1995,6 +2000,18 @@ class OutputParser:
             p = self.buf.find(FUNC_START, p + 1)
         return -1, False
 
+    @staticmethod
+    def _invoke_follows(rest: str):
+        """#5969: `rest` (what follows an `<invoke name="T">`) makes it a call's opener: the line ends there, or the call's
+        own next tag follows (`<parameter name=`, `</invoke>`: a one-line block inside `<function_calls>`).  None while
+        that is still arriving; False for anything else (prose that names the tag)."""
+        line = rest.lstrip(" \t")
+        if not line:
+            return None
+        if line[0] in "\r\n" or line.startswith(("<parameter name=", "</invoke>")):
+            return True
+        return None if "<parameter name=".startswith(line) or "</invoke>".startswith(line) else False
+
     def _dialect_opener(self):
         """#6022 (recover): where Claude's dialect starts without the template's wrapper in the answer: `<function_calls>` followed by an `<invoke name="T">` of a
         declared tool (outside code), or such an `<invoke name="T">` alone at the start of a line that ends its line.  -> (position, "fc" | "invoke" | "hold") or None;
@@ -2015,12 +2032,12 @@ class OutputParser:
                 if ok:
                     m = _INVOKE_OPEN.match(rest)
                     if m:
-                        line_end = rest[m.end():].lstrip(" \t")[:1]
+                        follows = self._invoke_follows(rest[m.end():])
                         if tag == "<invoke ":
-                            if not line_end:
+                            if follows is None:
                                 found = (p, "hold")
                                 break
-                            if line_end == "\n" and self._callable(m.group(1)):
+                            if follows and self._callable(m.group(1)):
                                 found = (p, "invoke")
                                 break
                         elif self._callable(m.group(1)):
@@ -2031,6 +2048,25 @@ class OutputParser:
                         break
                 p = self.buf.find(tag, p + 1)
         return found
+
+    def _invoke_end(self):
+        """The "invoke" state: the match of the `</invoke>` that ends the call in self.buf; None while that is not decided.
+        As #4701 decides a `</function>` of the template's form, since a value may quote the dialect: a `</parameter>` +
+        `</invoke>` ends the call when its wrapper's closer or another call follows, or the turn ends there; with more
+        closing tags later it is part of the value; prose with none after it ends the call once the turn ends or
+        CLOSE_LOOKAHEAD_CHARS of it have arrived."""
+        opens = (CALL_START, FUNCTION_CALLS_START, "<invoke ")
+        for m in _INVOKE_END.finditer(self.buf):
+            tail = self.buf[m.end():].lstrip()
+            if tail.startswith((CALL_END, FUNCTION_CALLS_END) + opens):
+                return m
+            if not tail or CALL_END.startswith(tail) or FUNCTION_CALLS_END.startswith(tail) \
+                    or any(t.startswith(tail) for t in opens):
+                return m if self._final else None      # its closer or the next call may still come
+            if PARAM_END in tail:
+                continue                                # closing tags again: the text was part of the value
+            return m if self._final or len(tail) > CLOSE_LOOKAHEAD_CHARS else None
+        return None
 
     def _bare_in_reasoning(self):
         """#5804 (recover): a `<function=NAME>` of a declared tool that opens a call in the reasoning without its wrapper (start of a line, outside code)
@@ -2728,7 +2764,7 @@ class OutputParser:
                     self.buf = self.buf[b:]
                     self.state, self.bare = "call", True
                     continue
-                dialect = self._dialect_opener() if self.recover and self.schemas else None
+                dialect = self._dialect_opener() if self.recover and (self.schemas or self.deferred) else None
                 if dialect is not None and (i < 0 or dialect[0] < i):
                     # #6022 (recover): Claude's dialect without the template's wrapper - `<function_calls>` around `<invoke>`, or a bare `<invoke name="T">`
                     # alone at the start of a line (a declared tool): the wrapper is put in front and the "invoke" state reads it
@@ -2753,7 +2789,7 @@ class OutputParser:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
                     tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
-                    if self.recover and self.schemas:
+                    if self.recover and (self.schemas or self.deferred):
                         tags += (FUNCTION_CALLS_START, "<invoke ")
                     j = len(self.buf) - self._hold(self.buf, tags)
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
@@ -2782,15 +2818,15 @@ class OutputParser:
                 # it is prose that names the format ("I'll use a <tool_call> block") - content, not a malformed call
                 # that ends the request.  Until its follower has arrived it is held, like a partial tag.
                 after = self.buf[i + len(CALL_START):].lstrip()
-                if self.recover and self.schemas and after.startswith("<i"):
+                if self.recover and (self.schemas or self.deferred) and after.startswith("<i"):
                     # #5969 (recover): Claude's `<invoke name="NAME">` dialect for a declared tool, its opener ending its
-                    # line: held whole as the "invoke" state reads it (a cut one, an undeclared name, or prose that only
-                    # names the tag - more text on the opener's line - stays the text it is)
+                    # line or followed by its first tag (_invoke_follows): held whole as the "invoke" state reads it (a
+                    # cut one, an undeclared name, or prose that only names the tag stays the text it is)
                     m = _INVOKE_OPEN.match(after)
-                    line_end = after[m.end():].lstrip(" \t")[:1] if m else ""
-                    if m and not line_end:
+                    follows = self._invoke_follows(after[m.end():]) if m else False
+                    if m and follows is None:
                         return out                       # what follows the opener decides
-                    if m and line_end == "\n" and self._callable(m.group(1)):
+                    if m and follows and self._callable(m.group(1)):
                         if i and self.buf[:i].strip():
                             out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                         self.buf = self.buf[i + len(CALL_START):]
@@ -2904,15 +2940,11 @@ class OutputParser:
                 # #5969 (recover): `<invoke name="T">` + `<parameter name="K">V</parameter>` ... `</invoke>`, its
                 # `</tool_call>` after it or left out at the end of the output: read in the template's form; a body that
                 # does not read, or one the output ends inside, is the text it is
-                m = _INVOKE_END.search(self.buf)
+                m = self._invoke_end()
                 if m is None:
                     return out                          # not whole yet; at the end, finish() returns it as text
                 rest = self.buf[m.end():]
                 tail = rest.lstrip()
-                if not tail and not self._final:
-                    return out                          # its `</tool_call>` may still come
-                if tail and (CALL_END.startswith(tail) or FUNCTION_CALLS_END.startswith(tail)) and not self._final:
-                    return out
                 closer = CALL_END if tail.startswith(CALL_END) else FUNCTION_CALLS_END if tail.startswith(FUNCTION_CALLS_END) else None   # #6022: `</function_calls>` too
                 drop = len(rest) - len(tail) + len(closer) if closer else 0
                 raw = self.buf[:m.end()]
@@ -2920,7 +2952,8 @@ class OutputParser:
                 try:
                     name = _INVOKE_OPEN.match(raw.lstrip()).group(1)
                     name = self.aliases.get(name, name)
-                    call = parse_tool_call(invoke_to_template(raw), self.schemas.get(name), self.notes, recover=True)
+                    call = parse_tool_call(invoke_to_template(raw), self.schemas.get(name), self.notes, recover=True,
+                                           invoke=True)
                     call.name = name
                 except (ValueError, AttributeError):
                     call = None
