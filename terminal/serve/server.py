@@ -317,7 +317,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals)
+                            tool_choice_of, unmark_think_literals, with_parse_only)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
@@ -5839,7 +5839,10 @@ class Service:
                 print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+        # the tools the parser reads calls of: the request's, those its history called (#4663) and its parse-only ones
+        # (parse_only_tool_names: the prompt was built from the request's own tools, so the model does not see them)
+        parse_tools = with_history_tools(with_parse_only(tools, sampling), sampling)
+        parser = self.parser_cls(thinking=thinking, tools=parse_tools, stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
@@ -5858,8 +5861,8 @@ class Service:
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
-        # the names the parser takes as declared: the request's tools and those its history called (#4663)
-        declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
+        # the names the parser takes as declared: the request's tools, those its history called (#4663), the parse-only ones
+        declared = [t.get("name") for t in parse_tools or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, on the template's own call form (the Qwen form; a JSON-form parser or another
         # family keeps sending the text as it is)
@@ -6290,7 +6293,7 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
-                                    parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
+                                    parser = self.parser_cls(thinking=False, tools=parse_tools,
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call")

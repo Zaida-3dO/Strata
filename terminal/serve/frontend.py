@@ -1436,6 +1436,37 @@ def json_tool_call(body: str, schemas: dict, any_name: bool = False) -> ToolCall
     return ToolCall(name=obj["name"], arguments=args) if isinstance(args, dict) else None
 
 
+def parse_only_tools(req: dict) -> list[dict]:
+    """The request's optional `parse_only_tool_names`: tools the harness can run that this turn did not show the model.
+    The parser reads calls of them as calls of declared tools (with their schema when one is given, as `parameters` or
+    `input_schema`); the prompt never lists them.  A list of names, or of {"name": N, ...}; anything else adds nothing."""
+    v = req.get("parse_only_tool_names") if isinstance(req, dict) else None
+    out = []
+    for x in v if isinstance(v, list) else []:
+        name = x if isinstance(x, str) else x.get("name") if isinstance(x, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            continue
+        tool = {"name": name.strip()}
+        params = (x.get("parameters") or x.get("input_schema")) if isinstance(x, dict) else None
+        if isinstance(params, dict):
+            tool["parameters"] = params
+        out.append(tool)
+    return out
+
+
+def with_parse_only(tools: list[dict] | None, req: dict) -> list[dict] | None:
+    """`tools` and then the request's parse-only tools (parse_only_tools), a declared tool winning a name clash; `tools`
+    itself (not a copy, None staying None) when there is nothing to add."""
+    extra = parse_only_tools(req)
+    have = {t.get("name") for t in tools or [] if isinstance(t, dict)}
+    add = []
+    for t in extra:
+        if t["name"] not in have:
+            have.add(t["name"])
+            add.append(t)
+    return [*(tools or []), *add] if add else tools
+
+
 LENIENT_MAX = 1 << 20           # the longest value lenient_json will try (it is a python loop)
 
 

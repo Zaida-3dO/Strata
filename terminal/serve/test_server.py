@@ -5185,6 +5185,36 @@ class ForcedToolChoice(unittest.TestCase):
         finally:
             self.svc.undeclared_tool_calls = "text"
 
+    def test_parse_only_tool_names_on_both_routes(self):
+        """parse_only_tool_names: a call of a tool the request lists there is a tool call on Chat Completions and on
+        Anthropic, in the default "text" mode, while the prompt the model saw does not name the tool."""
+        self.says(self._undeclared_call_answer("stage_settings"))
+        extra = {"parse_only_tool_names": [{"name": "stage_settings",
+                                            "input_schema": {"properties": {"q": {"type": "string"}}}}]}
+        for stream in (False, True):
+            with self.subTest(route="openai", stream=stream):
+                self.engine.prompts.clear()
+                code, b = self.openai(stream=stream, **extra)
+                finish, calls, _ = self.call_of(code, b, stream)
+                self.assertEqual((finish, calls), ("tool_calls", [("stage_settings", {"q": "2+2"})]), b)
+                self.assertIsNone(self._rejected_of(b, stream))
+                self.assertNotIn("stage_settings", self.tok.decode(self.engine.prompts[-1]))
+        body = {"model": "m", "max_tokens": 400, "messages": [{"role": "user", "content": "2+2?"}],
+                "tools": [{"name": "search", "input_schema": {"type": "object",
+                                                              "properties": {"q": {"type": "string"}}}}], **extra}
+        self.engine.prompts.clear()
+        req = urllib.request.Request(self.base + "/v1/messages", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            b = json.loads(r.read().decode())
+        self.assertEqual(b["stop_reason"], "tool_use", b)
+        self.assertEqual([(c["name"], c["input"]) for c in b["content"] if c["type"] == "tool_use"],
+                         [("stage_settings", {"q": "2+2"})])
+        self.assertNotIn("stage_settings", self.tok.decode(self.engine.prompts[-1]))
+        # without the field the same answer is text, as before
+        code, b = self.openai(stream=False)
+        self.assertEqual(self.call_of(code, b, False)[:2], ("stop", []), b)
+
     def test_undeclared_tool_calls_setting(self):
         from serve.server import undeclared_tool_calls_setting
         old = os.environ.pop("STRATA_UNDECLARED_TOOL_CALLS", None)
