@@ -4139,7 +4139,8 @@ class OutputParser:
             value = value[1:] if value.startswith("\n") else value
             value = value[:-1] if value.endswith("\n") else value
             v = coerce_value(value, declared, self.notes) if pname else _SKIP
-            written.add(pname)
+            if declared is None or _declares(declared, "string"):
+                written.add(pname)
             if v is not _SKIP:
                 args[pname] = v
         args = repair_arguments(args, self.schemas.get(name), self.notes)
