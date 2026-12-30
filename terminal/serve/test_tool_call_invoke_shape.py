@@ -59,6 +59,15 @@ class InvokeShape(unittest.TestCase):
     def test_unknown_name_in_call_mode(self):
         self.check(PLAIN, ("search", {"query": "solar flux"}), tools=TOOLS)    # not declared: the harness answers
 
+    def test_in_the_reasoning_with_no_tools_in_call_mode(self):
+        for step in (1, 7, 4096):
+            with self.subTest(step=step):
+                p = OutputParser(thinking=True, tools=None, recover=True, declared_only=True, deferred=True)
+                text = LINES + "\n</think>\n"
+                evs = [e for i in range(0, len(text), step) for e in p.feed(text[i:i + step])] + p.finish("stop")
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("get_weather", {"city": "Oslo"})])
+
     def test_unknown_name_in_text_mode_stays_text(self):
         self.assertEqual(run(PLAIN, TOOLS, 4096, deferred=False), ([], PLAIN))
 

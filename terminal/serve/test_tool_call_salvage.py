@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve.frontend import OutputParser  # noqa: E402
+from serve.hytk import HyOutputParser  # noqa: E402
 
 TOOLS = [{"name": "write", "parameters": {"properties": {"path": {"type": "string"},
                                                          "content": {"type": "string"},
@@ -44,6 +45,17 @@ class CutCalls(unittest.TestCase):
                     with self.subTest(recover=recover, step=step, reason=reason):
                         self.assertEqual(run(CUT, reason, step, recover=recover)[:2],
                                          ([("write", {"path": "b.py", "count": 3})], ""))
+
+    def test_every_parser_takes_salvage(self):
+        # the server passes it to whichever parser the model's template picks: one that does not take it fails every request
+        parsers, todo = [], [OutputParser]
+        while todo:
+            parsers.append(todo.pop())
+            todo += parsers[-1].__subclasses__()
+        self.assertIn(HyOutputParser, parsers)
+        for cls in parsers:
+            with self.subTest(parser=cls.__name__):
+                self.assertTrue(cls(thinking=False, tools=TOOLS, salvage=True).salvage)
 
     def test_cut_right_after_a_closer(self):
         text = CUT[:CUT.index("<parameter=content>")]
