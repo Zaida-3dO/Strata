@@ -1476,6 +1476,10 @@ _INVOKE_PART = re.compile(r'<(?:i(?:n(?:v(?:o(?:k(?:e(?:\s+(?:n(?:a(?:m(?:e(?:=(
 _INVOKE_PARAM = re.compile(r'((?:<invoke\s+name="[^"<>\n]+"\s*>|</parameter>)\s*)<parameter\s+name="([^"<>\n]+)"\s*>')
 # the call's end: `</invoke>` right after a value's `</parameter>` or the opener (a value may hold the words)
 _INVOKE_END = re.compile(r'(?:</parameter>|<invoke\s+name="[^"<>\n]+"\s*>)\s*</invoke>')
+# Claude's dialect with its namespace prefix on the tags (a model imitating Claude's own markup); read as the plain spelling
+_NS = "antml:"
+_NS_TAG = re.compile(r"<(/?)" + _NS + r"(function_calls|invoke|parameter)(?=[\s>])")
+_NS_TAGS = tuple(f"<{c}{_NS}{t}" for c in ("", "/") for t in ("function_calls", "invoke", "parameter"))
 
 
 def invoke_to_template(raw: str) -> str:
@@ -2980,6 +2984,18 @@ class OutputParser:
             p = self.buf.find(FUNC_START, p + 1)
         return -1, False
 
+    @staticmethod
+    def _invoke_follows(rest: str):
+        """#5969: `rest` (what follows an `<invoke name="T">`) makes it a call's opener: the line ends there, or the call's
+        own next tag follows (`<parameter name=`, `</invoke>`: a one-line block).  None while that is still arriving;
+        False for anything else (prose that names the tag)."""
+        line = rest.lstrip(" \t")
+        if not line:
+            return None
+        if line[0] in "\r\n" or line.startswith(("<parameter name=", "</invoke>")):
+            return True
+        return None if "<parameter name=".startswith(line) or "</invoke>".startswith(line) else False
+
     def _dialect_opener(self):
         """#6022 (recover): where Claude's dialect starts without the template's wrapper in the answer: `<function_calls>` followed by an `<invoke name="T">` of a
         declared tool (outside code), or such an `<invoke name="T">` alone at the start of a line that ends its line.  -> (position, "fc" | "invoke" | "hold") or None;
@@ -3000,12 +3016,12 @@ class OutputParser:
                 if ok:
                     m = _INVOKE_OPEN.match(rest)
                     if m:
-                        line_end = rest[m.end():].lstrip(" \t")[:1]
+                        follows = self._invoke_follows(rest[m.end():])
                         if tag == "<invoke ":
-                            if not line_end:
+                            if follows is None:
                                 found = (p, "hold")
                                 break
-                            if line_end == "\n" and self._callable(m.group(1)):
+                            if follows and self._callable(m.group(1)):
                                 found = (p, "invoke")
                                 break
                         elif self._callable(m.group(1)):
@@ -3698,7 +3714,32 @@ class OutputParser:
         self.buf += delta
         if self.schemas and delta:
             self._held = self._prefixed(len(delta))
+        if self.recover and delta and not self._held and self.state in ("content", "invoke"):
+            self._held = self._unspaced(len(delta))
         return self._feed()
+
+    def _unspaced(self, fresh: int) -> str:
+        """Claude's dialect written with its namespace prefix on the tags is the plain dialect (#5969 / #6022 read it): in
+        the answer such a tag is rewritten where a call could open (outside code), and inside a dialect call ("invoke")
+        each one.  Returns a tag still arriving at the end of the buffer, which feed() holds back until the next delta.
+        `fresh`: the length of the text just added (see _prefixed)."""
+        start = max(0, len(self.buf) - fresh - _PREFIX_LOOKBACK)
+        k = self.buf.find("<", start)
+        if k < 0:
+            return ""
+        out, pos = [], k
+        for m in _NS_TAG.finditer(self.buf, k):
+            if self.state == "invoke" or self._opens_at(m.start()):
+                out.append(self.buf[pos:m.start()] + "<" + m.group(1) + m.group(2))
+                pos = m.end()
+        if out:
+            self.buf = self.buf[:k] + "".join(out) + self.buf[pos:]
+        k = self.buf.rfind("<", max(0, len(self.buf) - max(map(len, _NS_TAGS))))
+        tail = self.buf[k:] if k >= 0 else ""
+        if tail.startswith(("<a", "</a")) and any(t.startswith(tail) for t in _NS_TAGS):
+            self.buf = self.buf[:k]
+            return tail
+        return ""
 
     def feed_token(self, piece: str, *, is_special: bool = False) -> list[Event]:
         """Feed one decoded token; when `is_special=True` on a dedicated `</think>` token (e.g. Qwen4 248069),
@@ -4036,10 +4077,10 @@ class OutputParser:
                     # line: held whole as the "invoke" state reads it (a cut one, an undeclared name, or prose that only
                     # names the tag - more text on the opener's line - stays the text it is)
                     m = _INVOKE_OPEN.match(after)
-                    line_end = after[m.end():].lstrip(" \t")[:1] if m else ""
-                    if m and not line_end:
+                    follows = self._invoke_follows(after[m.end():]) if m else False
+                    if m and follows is None:
                         return out                       # what follows the opener decides
-                    if m and line_end == "\n" and self._callable(m.group(1)):
+                    if m and follows and self._callable(m.group(1)):
                         if i and self.buf[:i].strip():
                             out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                         self._call_open = self.buf[i:body_start]
